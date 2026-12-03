@@ -1,0 +1,131 @@
+---
+sidebar_position: 46
+title: "Run Chat Completions (API)"
+---
+
+# Run a whole chat turn with one OpenAI request
+
+**`POST /api/v1/run/chat/completions` takes an OpenAI chat completion request. Open WebUI runs it the way the chat UI does, including tool calls, and returns the finished answer.**
+
+:::note Fork feature
+This route lives on the `feat/chat-completions-run` branch of [runyournode/open-webui](https://github.com/runyournode/open-webui/tree/feat/chat-completions-run). It is not part of upstream Open WebUI. This page is written so it can move to the [docs repository](https://github.com/open-webui/docs) (`docs/reference/`) unchanged if the feature is adopted.
+:::
+
+## Why
+
+On `POST /api/chat/completions`, Open WebUI runs the native tool loop only when the request names a saved chat. Without one, the client gets the model's first `tool_calls` back and nothing executes them. To get a finished answer, a client has to do what the UI does ([Server-Side Tool Calling, Path A](https://docs.openwebui.com/reference/server-side-tool-calling#path-a-full-agentic-loop)):
+
+1. create the chat;
+2. post the message with `chat_id`, `id`, `user_message` and `session_id`;
+3. poll until the task is done;
+4. read the answer out of the chat.
+
+This route does those four steps inside Open WebUI. The request is a standard OpenAI chat completion and so is the response. The path ends in `/chat/completions`, so any OpenAI client works once its base URL is set to `<owui>/api/v1/run`.
+
+| | Who runs the tools | Rounds | Built-in tools | Answer |
+| :--- | :--- | :--- | :--- | :--- |
+| **`/api/v1/run/chat/completions`** | Open WebUI | Full native loop | Yes | HTTP body, OpenAI shape, streamed or not |
+| `/api/chat/completions` + chat + polling (Path A) | Open WebUI | Full native loop | Yes | In the chat, after polling |
+| `/api/chat/completions` + `function_calling: legacy` (Path B) | Open WebUI | One, before the answer | No | HTTP body |
+| `/api/chat/completions`, plain | Nobody | — | No | Unexecuted `tool_calls` |
+
+## Quick start
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:3000/api/v1/run", api_key="sk-...")  # an Open WebUI API key
+
+reply = client.chat.completions.create(
+    model="my-workspace-model",  # its tools, filters and default features apply, as in the UI
+    messages=[{"role": "user", "content": "What does the order tool say about order 4711?"}],
+)
+print(reply.choices[0].message.content)
+```
+
+```bash
+curl -s $OWUI_URL/api/v1/run/chat/completions \
+  -H "Authorization: Bearer $OWUI_KEY" -H "Content-Type: application/json" \
+  -d '{"model": "my-workspace-model", "stream": true,
+       "messages": [{"role": "user", "content": "Search the web for the latest Open WebUI release."}]}'
+```
+
+Both routes are available: `/api/v1/run/chat/completions` and `/api/run/chat/completions`. They take the same authentication and permissions as `/api/chat/completions`: an API key or JWT, model access, and tool and feature permissions.
+
+## What it does
+
+1. **Saves the conversation as a chat.**
+   - If the request carries earlier turns, they become the chat's history. Open WebUI rebuilds the prompt of a saved chat from its stored history.
+   - `system` and `developer` messages are kept as the system prompt.
+2. **Applies the model's settings, as the UI does.** The UI copies them into every request; the backend does not read them on its own. Each one applies only when the request leaves the field out:
+
+   | Model setting | Request field it fills |
+   | :--- | :--- |
+   | **Tools** | `tool_ids` |
+   | **Skills** | `skill_ids` |
+   | **Default Filters** | `filter_ids` |
+   | **Default Features** (web search, image and video generation, code interpreter) | `features` |
+   | **Machine** | `machine_id` |
+
+   Memory follows the user's own setting. Access and permissions are still checked downstream.
+3. **Runs the turn as the UI does.** It goes through the same pipeline: native tool loop, built-in tools, filters, knowledge and MCP servers. The task gets a session of its own, so built-in tools are offered. A tool that needs the browser gets an immediate "disconnected" answer instead of waiting.
+4. **Waits for the turn to finish, then answers.** The reply is the text of the assistant's messages in the turn, without tool-call markup.
+
+## Request
+
+Any standard field is accepted (`model`, `messages`, `stream`, `stream_options`, `temperature`…), plus these Open WebUI fields, which the OpenAI SDKs send through `extra_body`:
+
+| Field | Meaning |
+| :--- | :--- |
+| `chat_id` | Continue this saved chat. Only the last user message of `messages` is added; the chat already holds the earlier turns. `409` while a reply is still running in it. |
+| `chat_retention` | What happens to the chat afterwards: `keep` (default), `archive`, or `delete`. Archiving or deleting needs the same rights as in the UI: your own chat, and the **Delete chats** permission to delete. |
+| `tool_ids`, `skill_ids`, `filter_ids`, `features`, `machine_id` | As on `/api/chat/completions`. They override the model's defaults. Send `"tool_ids": []` to run without the model's tools. |
+| `files`, `params`, `variables`, `folder_id`, `background_tasks` | As on `/api/chat/completions`. `background_tasks` defaults to `{}`, so no title, tag or follow-up generation runs unless you ask for it. |
+
+Images can be sent as `image_url` content parts. They are stored on the user message the way the UI stores attachments.
+
+Not accepted: client-side tools. A request with `tools` or `tool_choice`, a `role: "tool"` message, or an assistant message with `tool_calls` gets `400`. This route runs Open WebUI's tools; to have the client run its own tools, use `/api/chat/completions`. An empty `"tools": []` is passed through and, as on `/api/chat/completions`, turns built-in tools off.
+
+## Response
+
+`stream: false` (the default) returns a `chat.completion`:
+
+```json
+{
+  "id": "0dd5…",
+  "object": "chat.completion",
+  "model": "my-workspace-model",
+  "choices": [{"index": 0, "message": {"role": "assistant", "content": "Order 4711 shipped on…"}, "finish_reason": "stop"}],
+  "usage": {"prompt_tokens": 14868, "completion_tokens": 49, "total_tokens": 14917},
+  "chat_id": "92b8…",
+  "message_id": "0dd5…"
+}
+```
+
+- `usage` adds up every model call of the turn, so tool rounds are included.
+- `chat_id` and `message_id` point at the saved chat and reply. Clients that don't know these fields ignore them.
+
+`stream: true` returns Server-Sent Events:
+
+- **Chunks:** `chat.completion.chunk` objects carry the text as it is generated. The live reply is read about every 200 ms.
+- **Keep-alive:** a `: keepalive` comment is sent while tools run.
+- **End of stream:** a final chunk with `finish_reason: "stop"`, then a usage chunk if `stream_options.include_usage` is set, then `data: [DONE]`.
+
+If the client disconnects, the turn still finishes and the chat is kept, archived or deleted afterwards, as asked. With `delete`, the turn is stopped.
+
+## Errors
+
+| Status | When |
+| :--- | :--- |
+| `400` | Malformed request (see above), unknown model, invalid `chat_retention`. |
+| `403` / `404` | No access to the model, the chat or the folder; archiving or deleting a chat that isn't yours. |
+| `409` | A reply is still running in `chat_id`, or a tool call needed approval. Nobody can approve a call made through the API, so the call is rejected and the reply closed, as automations do. To run them without asking, send `"params": {"tool_approval_mode": "full"}`, the same choice a user can make in the chat. |
+| `502` | The model or the pipeline failed. `detail` holds the error saved on the reply. |
+
+Error bodies carry `chat_id` and `message_id` too. With `stream: true`, an error arrives as a `data: {"error": {...}}` event before `[DONE]`.
+
+## Limits
+
+- **One model per request.** Multi-model side-by-side replies are UI-only.
+- **Rewritten text when streaming.** When the live text is rewritten (for example a reasoning tag closing), streaming holds back until the final text is known.
+- **The chat runs as the caller.** A `chat_id` shared with write access can be continued, but only the owner can archive or delete it.
