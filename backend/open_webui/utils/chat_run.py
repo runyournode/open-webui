@@ -363,35 +363,18 @@ async def _stream(run: _Run, include_usage: bool):
             asyncio.create_task(run.finish_after_disconnect())
 
 
-MODEL_DEFAULT_FEATURES = ('web_search', 'image_generation', 'video_generation', 'code_interpreter')
+async def apply_model_defaults(request: Request, form_data: dict, model_id: str) -> dict:
+    """The request with the model's tools, default filters, default features and machine, unless the client set them.
 
-
-def apply_model_defaults(form_data: dict, model: dict | None) -> dict:
-    """The request with what the chat UI adds from the model's settings, for each field the client left out.
-
-    The UI sends the model's tools, skills, default filters, default features and machine with every message;
-    the pipeline does not read them from the model. Access and permissions are still checked downstream.
+    The chat UI adds these to every message and the pipeline does not read them from the model, so this fills them
+    in the way automations and channels do (admin Model Defaults included). Access and permissions are still checked
+    downstream.
     """
-    meta = ((model or {}).get('info') or {}).get('meta') or {}
-    defaults = {}
-    for field, key in (('tool_ids', 'toolIds'), ('skill_ids', 'skillIds'), ('filter_ids', 'defaultFilterIds')):
-        if field not in form_data and meta.get(key):
-            defaults[field] = list(meta[key])
-    if 'features' not in form_data:
-        capabilities = meta.get('capabilities') or {}
-        features = {
-            feature: True
-            for feature in meta.get('defaultFeatureIds') or []
-            if feature in MODEL_DEFAULT_FEATURES and capabilities.get(feature, True)
-        }
-        for feature, key in (('image_generation', 'imageModelId'), ('video_generation', 'videoModelId')):
-            if features.get(feature) and meta.get(key):
-                features[feature] = {'model': meta[key]}
-        if features:
-            defaults['features'] = features
-    machine_id = meta['machineId'] if 'machineId' in meta else meta.get('terminalId')
-    if machine_id and 'machine_id' not in form_data and 'terminal_id' not in form_data:
-        defaults['machine_id'] = machine_id
+    from open_webui.utils.automations import _resolve_model_defaults
+
+    defaults = await _resolve_model_defaults(request.app, model_id)
+    if 'terminal_id' in form_data:  # Former name of machine_id.
+        defaults.pop('machine_id', None)
     return {**defaults, **form_data}
 
 
@@ -431,7 +414,7 @@ async def run_chat_completion(request: Request, form_data: dict, user):
     model_id, retention = _validate_request(form_data)
     if not request.app.state.MODELS:
         await get_all_models(request, user=user)
-    form_data = apply_model_defaults(form_data, request.app.state.MODELS.get(model_id))
+    form_data = await apply_model_defaults(request, form_data, model_id)
     form_data = await apply_memory_preference(form_data, user)
     system_messages, history = build_chat_messages(form_data.get('messages'), model_id, user)
     *earlier_turns, user_message = history

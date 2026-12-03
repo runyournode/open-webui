@@ -133,41 +133,52 @@ def test_usage_in_openai_terms():
     assert get_openai_usage({'usage': {'duration': 1}}) is None
 
 
-MODEL = {
-    'id': 'helper',
-    'info': {
-        'meta': {
-            'toolIds': ['markgate_images', 'server:mcp:docs'],
-            'skillIds': ['summarise'],
-            'defaultFilterIds': ['pii'],
-            'defaultFeatureIds': ['web_search', 'image_generation', 'code_interpreter', 'unknown'],
-            'capabilities': {'code_interpreter': False},
-            'imageModelId': 'flux',
-            'machineId': 'machine:dev',
+class App:
+    class state:
+        MODELS = {
+            'helper': {
+                'id': 'helper',
+                'info': {
+                    'meta': {
+                        'toolIds': ['markgate_images', 'server:mcp:docs'],
+                        'skillIds': ['summarise'],
+                        'defaultFilterIds': ['pii'],
+                        'defaultFeatureIds': ['web_search', 'code_interpreter'],
+                        'machineId': 'machine:dev',
+                    }
+                },
+            },
+            'plain': {'id': 'plain'},
         }
-    },
-}
 
 
-def test_model_defaults_fill_what_the_ui_would_send():
-    form = apply_model_defaults({'model': 'helper'}, MODEL)
+class Request:
+    app = App
+
+
+@pytest.mark.asyncio
+async def test_model_defaults_fill_what_the_ui_would_send():
+    form = await apply_model_defaults(Request(), {'model': 'helper'}, 'helper')
 
     assert form['tool_ids'] == ['markgate_images', 'server:mcp:docs']
-    assert form['skill_ids'] == ['summarise']
     assert form['filter_ids'] == ['pii']
-    assert form['features'] == {'web_search': True, 'image_generation': {'model': 'flux'}}
     assert form['machine_id'] == 'machine:dev'
+    # The pipeline adds the model's skills itself; features need the capability and the admin switch.
+    assert 'skill_ids' not in form
+    assert 'features' not in form
 
 
-def test_client_fields_win_over_model_defaults():
-    form = apply_model_defaults({'tool_ids': [], 'features': {'web_search': False}, 'machine_id': None}, MODEL)
+@pytest.mark.asyncio
+async def test_client_fields_win_over_model_defaults():
+    form = await apply_model_defaults(Request(), {'tool_ids': [], 'machine_id': None}, 'helper')
 
     assert form['tool_ids'] == []
-    assert form['features'] == {'web_search': False}
     assert form['machine_id'] is None
     assert form['filter_ids'] == ['pii']
+    assert 'machine_id' not in await apply_model_defaults(Request(), {'terminal_id': 't1'}, 'helper')
 
 
-def test_model_without_settings_adds_nothing():
-    assert apply_model_defaults({'model': 'x'}, {'id': 'x'}) == {'model': 'x'}
-    assert apply_model_defaults({'model': 'x'}, None) == {'model': 'x'}
+@pytest.mark.asyncio
+async def test_model_without_settings_adds_nothing():
+    assert await apply_model_defaults(Request(), {'model': 'plain'}, 'plain') == {'model': 'plain'}
+    assert await apply_model_defaults(Request(), {'model': 'gone'}, 'gone') == {'model': 'gone'}
