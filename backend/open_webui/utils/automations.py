@@ -63,8 +63,7 @@ from open_webui.utils.machines import (
     resolve_machine_connection,
 )
 from pydantic_monty import AsyncMonty
-from open_webui.socket.main import get_event_emitter
-from open_webui.utils.tool_approval import pending_tool_calls
+from open_webui.utils.tool_approval import close_pending_tool_calls, pending_tool_calls
 from starlette.datastructures import Headers
 
 log = logging.getLogger(__name__)
@@ -662,29 +661,7 @@ async def _execute_automation(
             raise ValueError(str(reply['error']['content']))
         if reply and not reply.get('done') and pending_tool_calls(reply.get('output') or []):
             # Nobody is there to approve, so close the reply instead of leaving it waiting.
-            reason = 'needed approval, and nobody was there to give it'
-            async with Chats.edit_message_output(chat.id, assistant_msg_id) as message:
-                names = []
-                for call in pending_tool_calls(message.get('output') or []):
-                    call['status'] = 'rejected'
-                    names.append(call.get('name') or 'A tool')
-                    message['output'].append(
-                        {
-                            'type': 'function_call_output',
-                            'id': f'fco_{call.get("call_id")}',
-                            'call_id': call.get('call_id'),
-                            'output': [{'type': 'input_text', 'text': f'Error: tool call {reason}.'}],
-                            'status': 'rejected',
-                        }
-                    )
-                message['done'] = True
-                message['error'] = {'content': f'{", ".join(names)} {reason}.'}
-            emitter = await get_event_emitter(
-                {'user_id': user.id, 'chat_id': chat.id, 'message_id': assistant_msg_id}, update_db=False
-            )
-            if emitter:
-                await emitter({'type': 'chat:active', 'data': {'active': False}})
-            raise ValueError(message['error']['content'])
+            raise ValueError(await close_pending_tool_calls(chat.id, assistant_msg_id, user.id))
         if not reply or not reply.get('done'):
             raise ValueError('Automation reply did not complete')
 

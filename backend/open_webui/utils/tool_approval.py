@@ -32,6 +32,34 @@ def pending_tool_calls(output):
     ]
 
 
+async def close_pending_tool_calls(
+    chat_id: str, message_id: str, user_id: str, reason: str = 'needed approval, and nobody was there to give it'
+) -> str:
+    """Reject a reply's pending tool calls and close it, for runs nobody is there to approve. Returns the error."""
+    async with Chats.edit_message_output(chat_id, message_id) as message:
+        names = []
+        for call in pending_tool_calls(message.get('output') or []):
+            call['status'] = 'rejected'
+            names.append(call.get('name') or 'A tool')
+            message['output'].append(
+                {
+                    'type': 'function_call_output',
+                    'id': f'fco_{call.get("call_id")}',
+                    'call_id': call.get('call_id'),
+                    'output': [{'type': 'input_text', 'text': f'Error: tool call {reason}.'}],
+                    'status': 'rejected',
+                }
+            )
+        message['done'] = True
+        message['error'] = {'content': f'{", ".join(names)} {reason}.'}
+    emitter = await get_event_emitter(
+        {'user_id': user_id, 'chat_id': chat_id, 'message_id': message_id}, update_db=False
+    )
+    if emitter:
+        await emitter({'type': 'chat:active', 'data': {'active': False}})
+    return message['error']['content']
+
+
 def tool_continuation():
     return {
         'type': 'message',
