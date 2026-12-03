@@ -11,6 +11,7 @@ os.environ.setdefault('DATA_DIR', tempfile.mkdtemp(prefix='owui-chat-run-'))
 os.environ.setdefault('WEBUI_SECRET_KEY', 'test-only-secret')
 
 from open_webui.utils.chat_run import (  # noqa: E402
+    apply_model_defaults,
     build_chat_messages,
     get_openai_usage,
     get_reply_text,
@@ -130,3 +131,43 @@ def test_usage_in_openai_terms():
     }
     assert get_openai_usage({}) is None
     assert get_openai_usage({'usage': {'duration': 1}}) is None
+
+
+MODEL = {
+    'id': 'helper',
+    'info': {
+        'meta': {
+            'toolIds': ['markgate_images', 'server:mcp:docs'],
+            'skillIds': ['summarise'],
+            'defaultFilterIds': ['pii'],
+            'defaultFeatureIds': ['web_search', 'image_generation', 'code_interpreter', 'unknown'],
+            'capabilities': {'code_interpreter': False},
+            'imageModelId': 'flux',
+            'machineId': 'machine:dev',
+        }
+    },
+}
+
+
+def test_model_defaults_fill_what_the_ui_would_send():
+    form = apply_model_defaults({'model': 'helper'}, MODEL)
+
+    assert form['tool_ids'] == ['markgate_images', 'server:mcp:docs']
+    assert form['skill_ids'] == ['summarise']
+    assert form['filter_ids'] == ['pii']
+    assert form['features'] == {'web_search': True, 'image_generation': {'model': 'flux'}}
+    assert form['machine_id'] == 'machine:dev'
+
+
+def test_client_fields_win_over_model_defaults():
+    form = apply_model_defaults({'tool_ids': [], 'features': {'web_search': False}, 'machine_id': None}, MODEL)
+
+    assert form['tool_ids'] == []
+    assert form['features'] == {'web_search': False}
+    assert form['machine_id'] is None
+    assert form['filter_ids'] == ['pii']
+
+
+def test_model_without_settings_adds_nothing():
+    assert apply_model_defaults({'model': 'x'}, {'id': 'x'}) == {'model': 'x'}
+    assert apply_model_defaults({'model': 'x'}, None) == {'model': 'x'}
