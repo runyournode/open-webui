@@ -2030,6 +2030,19 @@ generate_chat_completions = chat_completion
 generate_chat_completion = chat_completion
 
 
+@app.post('/api/run/chat/completions')
+@app.post('/api/v1/run/chat/completions')
+async def run_chat_completion(
+    request: Request,
+    form_data: dict,
+    user=Depends(get_verified_user),
+):
+    """An OpenAI chat completion run as a saved chat, like the UI: the model's tools run until it answers."""
+    from open_webui.utils.chat_run import run_chat_completion as run_chat
+
+    return await run_chat(request, form_data, user)
+
+
 @app.post('/api/v1/chats/{id}/messages/{message_id}/resolve')
 async def resolve_chat_message_tool_call(
     request: Request,
