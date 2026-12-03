@@ -57,17 +57,19 @@ Both routes are available: `/api/v1/run/chat/completions` and `/api/run/chat/com
 1. **Saves the conversation as a chat.**
    - If the request carries earlier turns, they become the chat's history. Open WebUI rebuilds the prompt of a saved chat from its stored history.
    - `system` and `developer` messages are kept as the system prompt.
-2. **Applies the model's settings, as the UI does.** The UI copies them into every request; the backend does not read them on its own. Each one applies only when the request leaves the field out:
+2. **Applies the model's settings, as the UI does.** `/api/chat/completions` applies a workspace model's base model, system prompt, parameters, always-on filters and skills by itself. The web UI adds the rest to every request, so this route adds it the way automations and channels do. Each one applies only when the request leaves the field out:
 
    | Model setting | Request field it fills |
    | :--- | :--- |
-   | **Tools** | `tool_ids` |
-   | **Skills** | `skill_ids` |
+   | **Tools**, or the admin's default **Tools** (**Admin Settings > Models > Model Defaults**) for a model without its own list | `tool_ids` |
    | **Default Filters** | `filter_ids` |
-   | **Default Features** (web search, image and video generation, code interpreter) | `features` |
+   | **Default Features**: web search, image and video generation. Each needs the model's capability and the admin switch. | `features` |
    | **Machine** | `machine_id` |
 
-   Memory follows the user's own setting. Access and permissions are still checked downstream.
+   - **Code interpreter:** a default **Code Interpreter** is not turned on, because it runs in the browser. Send `"features": {"code_interpreter": true}` if your engine runs server-side.
+   - **Memory:** follows the user's own setting.
+   - **Knowledge:** the model's **Knowledge** is searched through the built-in tools, which this route enables.
+   - **Checks:** access and permissions are still checked downstream.
 3. **Runs the turn as the UI does.** It goes through the same pipeline: native tool loop, built-in tools, filters, knowledge and MCP servers. The task gets a session of its own, so built-in tools are offered. A tool that needs the browser gets an immediate "disconnected" answer instead of waiting.
 4. **Waits for the turn to finish, then answers.** The reply is the text of the assistant's messages in the turn, without tool-call markup.
 
@@ -79,7 +81,8 @@ Any standard field is accepted (`model`, `messages`, `stream`, `stream_options`,
 | :--- | :--- |
 | `chat_id` | Continue this saved chat. Only the last user message of `messages` is added; the chat already holds the earlier turns. `409` while a reply is still running in it. |
 | `chat_retention` | What happens to the chat afterwards: `keep` (default), `archive`, or `delete`. Archiving or deleting needs the same rights as in the UI: your own chat, and the **Delete chats** permission to delete. |
-| `tool_ids`, `skill_ids`, `filter_ids`, `features`, `machine_id` | As on `/api/chat/completions`. They override the model's defaults. Send `"tool_ids": []` to run without the model's tools. |
+| `tool_ids`, `filter_ids`, `features`, `machine_id` | As on `/api/chat/completions`. They override the model's defaults. Send `"tool_ids": []` to run without the model's tools. |
+| `skill_ids` | As on `/api/chat/completions`, added to the model's own skills. |
 | `files`, `params`, `variables`, `folder_id`, `background_tasks` | As on `/api/chat/completions`. `background_tasks` defaults to `{}`, so no title, tag or follow-up generation runs unless you ask for it. |
 
 Images can be sent as `image_url` content parts. They are stored on the user message the way the UI stores attachments.
