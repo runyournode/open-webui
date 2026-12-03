@@ -23,6 +23,7 @@ from open_webui.tasks import tasks as running_tasks
 from open_webui.utils.access_control import has_permission
 from open_webui.utils.access_control.folders import has_folder_write_access
 from open_webui.utils.misc import chat_completion_message_template, chat_completion_template, get_output_text
+from open_webui.utils.models import get_all_models
 from open_webui.utils.tool_approval import close_pending_tool_calls, pending_tool_calls
 
 log = logging.getLogger(__name__)
@@ -362,6 +363,52 @@ async def _stream(run: _Run, include_usage: bool):
             asyncio.create_task(run.finish_after_disconnect())
 
 
+MODEL_DEFAULT_FEATURES = ('web_search', 'image_generation', 'video_generation', 'code_interpreter')
+
+
+def apply_model_defaults(form_data: dict, model: dict | None) -> dict:
+    """The request with what the chat UI adds from the model's settings, for each field the client left out.
+
+    The UI sends the model's tools, skills, default filters, default features and machine with every message;
+    the pipeline does not read them from the model. Access and permissions are still checked downstream.
+    """
+    meta = ((model or {}).get('info') or {}).get('meta') or {}
+    defaults = {}
+    for field, key in (('tool_ids', 'toolIds'), ('skill_ids', 'skillIds'), ('filter_ids', 'defaultFilterIds')):
+        if field not in form_data and meta.get(key):
+            defaults[field] = list(meta[key])
+    if 'features' not in form_data:
+        capabilities = meta.get('capabilities') or {}
+        features = {
+            feature: True
+            for feature in meta.get('defaultFeatureIds') or []
+            if feature in MODEL_DEFAULT_FEATURES and capabilities.get(feature, True)
+        }
+        for feature, key in (('image_generation', 'imageModelId'), ('video_generation', 'videoModelId')):
+            if features.get(feature) and meta.get(key):
+                features[feature] = {'model': meta[key]}
+        if features:
+            defaults['features'] = features
+    machine_id = meta['machineId'] if 'machineId' in meta else meta.get('terminalId')
+    if machine_id and 'machine_id' not in form_data and 'terminal_id' not in form_data:
+        defaults['machine_id'] = machine_id
+    return {**defaults, **form_data}
+
+
+async def apply_memory_preference(form_data: dict, user) -> dict:
+    """Turn memory on when the user has it on in the chat UI, unless the request says otherwise."""
+    features = form_data.get('features') or {}
+    if 'memory' in features:
+        return form_data
+    ui_settings = (user.settings.ui or {}) if getattr(user, 'settings', None) else {}
+    memory = ui_settings.get('memory')
+    if memory is None:
+        memory = ((await Config.get('ui.default_interface_settings')) or {}).get('memory')
+    if memory is None:
+        memory = await Config.get('memories.enable')
+    return {**form_data, 'features': {**features, 'memory': True}} if memory else form_data
+
+
 def _validate_request(form_data: dict) -> tuple[str, str]:
     model_id = form_data.get('model')
     if not model_id or not isinstance(model_id, str):
@@ -382,6 +429,10 @@ def _validate_request(form_data: dict) -> tuple[str, str]:
 async def run_chat_completion(request: Request, form_data: dict, user):
     """Run an OpenAI chat completion request as a saved chat turn, and answer once the turn is done."""
     model_id, retention = _validate_request(form_data)
+    if not request.app.state.MODELS:
+        await get_all_models(request, user=user)
+    form_data = apply_model_defaults(form_data, request.app.state.MODELS.get(model_id))
+    form_data = await apply_memory_preference(form_data, user)
     system_messages, history = build_chat_messages(form_data.get('messages'), model_id, user)
     *earlier_turns, user_message = history
     chat_id, created_chat_id, parent_id = await _prepare_chat(
