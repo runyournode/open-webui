@@ -18,6 +18,7 @@ from open_webui.utils.chat_run import (  # noqa: E402
     get_output_items,
     get_reasoning_text,
     get_reply_text,
+    resolve_chat_retention,
 )
 
 
@@ -253,3 +254,23 @@ def test_stream_holds_back_rewritten_text_until_the_end():
 
 def test_stream_sends_a_saved_reply_without_output_items():
     assert _StreamedOutput().final_events({'content': 'Plain'}) == [{'delta': {'content': 'Plain'}}]
+
+
+def test_stream_without_items_sends_only_text():
+    sent = _StreamedOutput(include_items=False)
+    # A call waiting for its result does not hold back text when items aren't sent.
+    assert _texts(sent.events(TOOL_TURN[:2] + TOOL_TURN[5:6])) == [{'reasoning_content': 'Look it up.\nIt said 42.'}]
+    assert _texts(sent.final_events({'output': TOOL_TURN})) == [{'content': 'It is 42.'}]
+
+
+class Admin(User):
+    role = 'admin'
+
+
+@pytest.mark.asyncio
+async def test_retention_defaults_to_deleting_the_chat_the_route_creates():
+    assert await resolve_chat_retention(None, None, Admin()) == 'delete'
+    # A chat the client continues is never deleted unless it asks.
+    assert await resolve_chat_retention(None, 'chat-1', Admin()) == 'keep'
+    assert await resolve_chat_retention('keep', None, Admin()) == 'keep'
+    assert await resolve_chat_retention('archive', 'chat-1', Admin()) == 'archive'

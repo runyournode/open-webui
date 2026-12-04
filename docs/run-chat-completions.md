@@ -54,7 +54,7 @@ Both routes are available: `/api/v1/run/chat/completions` and `/api/run/chat/com
 
 ## What it does
 
-1. **Saves the conversation as a chat.**
+1. **Saves the conversation as a chat.** The native tool loop only runs for a saved chat, so the route creates one, and by default deletes it once the turn is over (see `chat_retention`).
    - If the request carries earlier turns, they become the chat's history. Open WebUI rebuilds the prompt of a saved chat from its stored history.
    - `system` and `developer` messages are kept as the system prompt.
 2. **Applies the model's settings, as the UI does.** `/api/chat/completions` applies a workspace model's base model, system prompt, parameters, always-on filters and skills by itself. The web UI adds the rest to every request, so this route adds it the way automations and channels do. Each one applies only when the request leaves the field out:
@@ -71,7 +71,7 @@ Both routes are available: `/api/v1/run/chat/completions` and `/api/run/chat/com
    - **Knowledge:** the model's **Knowledge** is searched through the built-in tools, which this route enables.
    - **Checks:** access and permissions are still checked downstream.
 3. **Runs the turn as the UI does.** It goes through the same pipeline: native tool loop, built-in tools, filters, knowledge and MCP servers. The task gets a session of its own, so built-in tools are offered. A tool that needs the browser gets an immediate "disconnected" answer instead of waiting.
-4. **Waits for the turn to finish, then answers.** The reply is the text of the assistant's messages in the turn, without tool-call markup. The whole turn (reasoning, tool calls and their results) comes in an extra `output` field.
+4. **Waits for the turn to finish, then answers.** The reply is the text of the assistant's messages in the turn, without tool-call markup, and the model's reasoning. On request, the whole turn (reasoning, tool calls and their results) comes in an extra `output` field.
 
 ## Request
 
@@ -80,7 +80,8 @@ Any standard field is accepted (`model`, `messages`, `stream`, `stream_options`,
 | Field | Meaning |
 | :--- | :--- |
 | `chat_id` | Continue this saved chat. Only the last user message of `messages` is added; the chat already holds the earlier turns. `409` while a reply is still running in it. |
-| `chat_retention` | What happens to the chat afterwards: `keep` (default), `archive`, or `delete`. Archiving or deleting needs the same rights as in the UI: your own chat, and the **Delete chats** permission to delete. |
+| `chat_retention` | What happens to the chat afterwards: `keep`, `archive` or `delete`. Archiving or deleting needs the same rights as in the UI: your own chat, and the **Delete chats** permission to delete. **Default:** a chat the route creates is deleted, so API calls don't fill the user's chat list; a user without the **Delete chats** permission gets it archived instead. A chat continued with `chat_id` is kept: the route never deletes a chat it did not create unless asked. Send `keep` to see the run in the UI or to continue it later with `chat_id`. |
+| `include_output` | `true` adds the whole turn to the response, as `output` items (see [Response](#response)). Off by default. |
 | `tool_ids`, `filter_ids`, `features`, `machine_id` | As on `/api/chat/completions`. They override the model's defaults. Send `"tool_ids": []` to run without the model's tools. |
 | `skill_ids` | As on `/api/chat/completions`, added to the model's own skills. |
 | `files`, `params`, `variables`, `folder_id`, `background_tasks` | As on `/api/chat/completions`. `background_tasks` defaults to `{}`, so no title, tag or follow-up generation runs unless you ask for it. |
@@ -114,20 +115,20 @@ Not accepted: client-side tools. A request with `tools` or `tool_choice`, a `rol
 - `content` is the text of the assistant's messages in the turn.
 - `reasoning_content` holds the model's reasoning across the turn, including the reasoning between tool calls. It is the field Open WebUI uses when it emits the OpenAI format, and the one DeepSeek, vLLM and llama.cpp use. It is left out when the model gave no reasoning.
 - `usage` adds up every model call of the turn, so tool rounds are included.
-- `output` is the whole turn, in order: reasoning, each tool call, its result, and the messages. The items use the [Responses API](https://platform.openai.com/docs/api-reference/responses/object) item format (`reasoning`, `function_call`, `function_call_output`, `message`), which is how Open WebUI saves a reply. A client can use it to show the steps or act on a tool's result.
+- `output`, only with `"include_output": true`, is the whole turn, in order: reasoning, each tool call, its result, and the messages. The items use the [Responses API](https://platform.openai.com/docs/api-reference/responses/object) item format (`reasoning`, `function_call`, `function_call_output`, `message`), which is how Open WebUI saves a reply. A client can use it to show the steps or act on a tool's result.
   - Chat Completions has no field for tool calls the server already ran: `message.tool_calls` asks the client to run them, so they are not put there.
   - Images a tool returned are `input_image` parts whose `image_url` is an Open WebUI file URL (`/api/v1/files/{id}/content`), readable with the same credentials.
   - Calls Open WebUI hides in the chat, and item types other than these four (such as the code interpreter's), are left out.
-- `chat_id` and `message_id` point at the saved chat and reply. Clients that don't know these fields ignore them.
+- `chat_id` and `message_id` point at the saved chat and reply (gone once the chat is deleted, the default). Clients that don't know these fields ignore them.
 
 `stream: true` returns Server-Sent Events:
 
 - **Chunks:** `chat.completion.chunk` objects carry the text as it is generated, with the reasoning in `delta.reasoning_content` and the answer in `delta.content`. The live reply is read about every 200 ms.
-- **Tool calls:** each tool call and each result is sent once it is complete, as an `output_item` (the same item as in `output`) on a chunk with an empty `delta`. Chunks come in the order of the turn, so a client gets the reasoning, then the call, then its result, and so on. OpenAI clients ignore the field.
+- **Tool calls:** with `"include_output": true`, each tool call and each result is sent once it is complete, as an `output_item` (the same item as in `output`) on a chunk with an empty `delta`. Chunks come in the order of the turn, so a client gets the reasoning, then the call, then its result, and so on. OpenAI clients ignore the field.
 - **Keep-alive:** a `: keepalive` comment is sent while tools run.
 - **End of stream:** a final chunk with `finish_reason: "stop"`, then a usage chunk if `stream_options.include_usage` is set, then `data: [DONE]`.
 
-If the client disconnects, the turn still finishes and the chat is kept, archived or deleted afterwards, as asked. With `delete`, the turn is stopped.
+If the client disconnects, the turn still finishes and the chat is kept or archived afterwards, as asked. With `delete` (the default for a new chat), nobody can read the reply any more, so the turn is stopped and the chat deleted.
 
 ## Errors
 

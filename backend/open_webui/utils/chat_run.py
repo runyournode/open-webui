@@ -39,6 +39,7 @@ RESERVED_FIELDS = (
     'stream_options',
     'chat_id',
     'chat_retention',
+    'include_output',
     'id',
     'parent_id',
     'user_message',
@@ -196,16 +197,28 @@ def get_openai_usage(message: dict) -> dict | None:
     }
 
 
+async def _can_delete_chats(user) -> bool:
+    return user.role == 'admin' or await has_permission(user.id, 'chat.delete', await Config.get('user.permissions'))
+
+
+async def resolve_chat_retention(retention: str | None, chat_id: str | None, user) -> str:
+    """The retention asked for, or the default: a chat the route creates is deleted, a continued chat is kept.
+
+    A user who may not delete chats gets the new chat archived instead, so it stays out of the chat list.
+    """
+    if retention:
+        return retention
+    if chat_id:
+        return 'keep'
+    return 'delete' if await _can_delete_chats(user) else 'archive'
+
+
 async def _check_retention_allowed(retention: str, user, chat_owner_id: str | None):
     if retention == 'keep':
         return
     if chat_owner_id is not None and chat_owner_id != user.id:
         raise HTTPException(status.HTTP_403_FORBIDDEN, 'Only your own chats can be archived or deleted.')
-    if (
-        retention == 'delete'
-        and user.role != 'admin'
-        and not await has_permission(user.id, 'chat.delete', await Config.get('user.permissions'))
-    ):
+    if retention == 'delete' and not await _can_delete_chats(user):
         raise HTTPException(status.HTTP_403_FORBIDDEN, ERROR_MESSAGES.ACCESS_PROHIBITED)
 
 
@@ -310,6 +323,7 @@ class _Run:
     chat_id: str
     message_id: str
     task_id: str | None
+    include_output: bool = False
 
     @property
     def task(self) -> asyncio.Task | None:
@@ -371,7 +385,9 @@ async def _respond(run: _Run):
         usage=get_openai_usage(message),
     )
     response['id'] = run.message_id
-    return {**response, 'output': get_output_items(message.get('output')), **run.ids}
+    if run.include_output:
+        response['output'] = get_output_items(message.get('output'))
+    return {**response, **run.ids}
 
 
 def _sse(data) -> str:
@@ -383,7 +399,8 @@ class _StreamedOutput:
 
     TEXT_FIELDS = {'reasoning': 'reasoning_content', 'message': 'content'}
 
-    def __init__(self):
+    def __init__(self, include_items: bool = True):
+        self.include_items = include_items  # Whether tool calls and results are sent as output_item.
         self.text = {}  # item id -> text sent
         self.items = set()  # ids of the tool items sent
         self.started = set()  # text fields with text sent
@@ -414,7 +431,7 @@ class _StreamedOutput:
                     events.append({'delta': {field: f'\n{new}' if not sent and field in self.started else new}})
                     self.text[key] = text
                     self.started.add(field)
-            elif key not in self.items:
+            elif self.include_items and key not in self.items:
                 if not final and (
                     (item['type'] == 'function_call' and item.get('call_id') not in has_output)
                     or item.get('status') == 'in_progress'
@@ -448,7 +465,7 @@ async def _stream(run: _Run, include_usage: bool):
     finished = False
     try:
         yield _sse(run.chunk({'role': 'assistant', 'content': ''}))
-        sent = _StreamedOutput()
+        sent = _StreamedOutput(include_items=run.include_output)
         last_write = time.monotonic()
         while run.running():
             await run.wait(STREAM_POLL_INTERVAL)
@@ -509,7 +526,7 @@ async def apply_memory_preference(form_data: dict, user) -> dict:
     return {**form_data, 'features': {**features, 'memory': True}} if memory else form_data
 
 
-def _validate_request(form_data: dict) -> tuple[str, str]:
+def _validate_request(form_data: dict) -> tuple[str, str | None]:
     model_id = form_data.get('model')
     if not model_id or not isinstance(model_id, str):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, 'model is required.')
@@ -518,8 +535,8 @@ def _validate_request(form_data: dict) -> tuple[str, str]:
             status.HTTP_400_BAD_REQUEST,
             'Client-side tools are not supported here: pass tool_ids to use Open WebUI tools.',
         )
-    retention = form_data.get('chat_retention') or 'keep'
-    if retention not in CHAT_RETENTION_MODES:
+    retention = form_data.get('chat_retention') or None
+    if retention is not None and retention not in CHAT_RETENTION_MODES:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST, f'chat_retention must be one of: {", ".join(CHAT_RETENTION_MODES)}.'
         )
@@ -529,6 +546,7 @@ def _validate_request(form_data: dict) -> tuple[str, str]:
 async def run_chat_completion(request: Request, form_data: dict, user):
     """Run an OpenAI chat completion request as a saved chat turn, and answer once the turn is done."""
     model_id, retention = _validate_request(form_data)
+    retention = await resolve_chat_retention(retention, form_data.get('chat_id'), user)
     if not request.app.state.MODELS:
         await get_all_models(request, user=user)
     form_data = await apply_model_defaults(request, form_data, model_id)
@@ -581,6 +599,7 @@ async def run_chat_completion(request: Request, form_data: dict, user):
         chat_id=result['chat_id'],
         message_id=assistant_message_id,
         task_id=task_ids[0] if task_ids else None,
+        include_output=form_data.get('include_output') is True,
     )
     if form_data.get('stream') is not True:
         return await _respond(run)
