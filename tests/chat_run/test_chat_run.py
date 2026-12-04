@@ -11,9 +11,12 @@ os.environ.setdefault('DATA_DIR', tempfile.mkdtemp(prefix='owui-chat-run-'))
 os.environ.setdefault('WEBUI_SECRET_KEY', 'test-only-secret')
 
 from open_webui.utils.chat_run import (  # noqa: E402
+    _SentText,
     apply_model_defaults,
     build_chat_messages,
     get_openai_usage,
+    get_reasoning_text,
+    get_reply_fields,
     get_reply_text,
 )
 
@@ -182,3 +185,34 @@ async def test_client_fields_win_over_model_defaults():
 async def test_model_without_settings_adds_nothing():
     assert await apply_model_defaults(Request(), {'model': 'plain'}, 'plain') == {'model': 'plain'}
     assert await apply_model_defaults(Request(), {'model': 'gone'}, 'gone') == {'model': 'gone'}
+
+
+TOOL_TURN = [
+    {'type': 'reasoning', 'content': [{'type': 'output_text', 'text': 'Look it up.'}], 'summary': None},
+    {'type': 'function_call', 'name': 'lookup', 'arguments': '{}'},
+    {'type': 'function_call_output', 'output': [{'type': 'input_text', 'text': '42'}]},
+    {'type': 'reasoning', 'content': [], 'summary': [{'type': 'summary_text', 'text': 'It said 42.'}]},
+    {'type': 'reasoning', 'content': [{'type': 'output_text', 'text': '  '}]},
+    {'type': 'message', 'content': [{'type': 'output_text', 'text': 'It is 42.'}]},
+]
+
+
+def test_reasoning_text_joins_each_reasoning_item():
+    assert get_reasoning_text(TOOL_TURN) == 'Look it up.\nIt said 42.'
+    assert get_reasoning_text(None) == ''
+    assert get_reply_fields(TOOL_TURN) == {'reasoning_content': 'Look it up.\nIt said 42.', 'content': 'It is 42.'}
+    assert get_reply_fields([], 'Saved text') == {'reasoning_content': '', 'content': 'Saved text'}
+
+
+def test_stream_sends_only_new_text_and_holds_back_rewrites():
+    sent = _SentText()
+    assert sent.delta({'reasoning_content': 'Look', 'content': ''}) == {'reasoning_content': 'Look'}
+    assert sent.delta({'reasoning_content': 'Look it up.', 'content': 'It'}) == {
+        'reasoning_content': ' it up.',
+        'content': 'It',
+    }
+    assert sent.delta({'reasoning_content': 'Look it up.', 'content': 'It'}) == {}
+    # A rewritten field is not resent; the other still streams.
+    assert sent.delta({'reasoning_content': 'Rewritten', 'content': 'It is'}) == {'content': ' is'}
+    assert sent.diverged({'reasoning_content': 'Rewritten', 'content': 'It is'})
+    assert not sent.diverged({'reasoning_content': 'Look it up. More', 'content': 'It is 42.'})

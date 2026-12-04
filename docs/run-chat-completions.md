@@ -98,19 +98,21 @@ Not accepted: client-side tools. A request with `tools` or `tool_choice`, a `rol
   "id": "0dd5…",
   "object": "chat.completion",
   "model": "my-workspace-model",
-  "choices": [{"index": 0, "message": {"role": "assistant", "content": "Order 4711 shipped on…"}, "finish_reason": "stop"}],
+  "choices": [{"index": 0, "message": {"role": "assistant", "content": "Order 4711 shipped on…", "reasoning_content": "Let me look the order up…"}, "finish_reason": "stop"}],
   "usage": {"prompt_tokens": 14868, "completion_tokens": 49, "total_tokens": 14917},
   "chat_id": "92b8…",
   "message_id": "0dd5…"
 }
 ```
 
+- `content` is the text of the assistant's messages in the turn.
+- `reasoning_content` holds the model's reasoning across the turn, including the reasoning between tool calls. It is the field Open WebUI uses when it emits the OpenAI format, and the one DeepSeek, vLLM and llama.cpp use. It is left out when the model gave no reasoning.
 - `usage` adds up every model call of the turn, so tool rounds are included.
 - `chat_id` and `message_id` point at the saved chat and reply. Clients that don't know these fields ignore them.
 
 `stream: true` returns Server-Sent Events:
 
-- **Chunks:** `chat.completion.chunk` objects carry the text as it is generated. The live reply is read about every 200 ms.
+- **Chunks:** `chat.completion.chunk` objects carry the text as it is generated, with the reasoning in `delta.reasoning_content` and the answer in `delta.content`. The live reply is read about every 200 ms.
 - **Keep-alive:** a `: keepalive` comment is sent while tools run.
 - **End of stream:** a final chunk with `finish_reason: "stop"`, then a usage chunk if `stream_options.include_usage` is set, then `data: [DONE]`.
 

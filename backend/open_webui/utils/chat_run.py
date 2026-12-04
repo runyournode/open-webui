@@ -138,6 +138,29 @@ def get_reply_text(message: dict) -> str:
     )
 
 
+def get_reasoning_text(output: list | None) -> str:
+    """The model's reasoning across the turn, from the output's reasoning items (their text, else their summary)."""
+    texts = []
+    for item in output if isinstance(output, list) else []:
+        if not isinstance(item, dict) or item.get('type') != 'reasoning':
+            continue
+        parts = item.get('content') or item.get('summary') or []
+        if not isinstance(parts, list):
+            continue
+        text = ''.join(str(part['text']) for part in parts if isinstance(part, dict) and part.get('text') is not None)
+        if text.strip():
+            texts.append(text)
+    return '\n'.join(texts)
+
+
+def get_reply_fields(output: list | None, content=None) -> dict:
+    """The reply as the chat completion fields carrying it: reasoning_content, as Open WebUI emits it, and content."""
+    return {
+        'reasoning_content': get_reasoning_text(output),
+        'content': get_output_text(output) or (content if isinstance(content, str) else ''),
+    }
+
+
 def get_openai_usage(message: dict) -> dict | None:
     usage = message.get('usage')
     if not isinstance(usage, dict):
@@ -202,10 +225,10 @@ async def _finish_reply(chat_id: str, message_id: str, user) -> tuple[dict, str 
     return message, (str(error) if error else None), status.HTTP_502_BAD_GATEWAY
 
 
-async def _get_live_text(request: Request, chat_id: str, message_id: str) -> str | None:
+async def _get_live_output(request: Request, chat_id: str, message_id: str) -> list | None:
     for stream in await get_response_streams_by_chat_id(request.app.state.redis, chat_id):
         if stream.get('message_id') == message_id:
-            return stream.get('content') or ''
+            return stream.get('output') or []
     return None
 
 
@@ -316,7 +339,12 @@ async def _respond(run: _Run):
     message, error, error_status = await run.finish()
     if error:
         return JSONResponse(status_code=error_status, content={'detail': error, **run.ids})
-    response = chat_completion_message_template(run.model_id, get_reply_text(message), usage=get_openai_usage(message))
+    response = chat_completion_message_template(
+        run.model_id,
+        get_reply_text(message),
+        reasoning_content=get_reasoning_text(message.get('output')) or None,
+        usage=get_openai_usage(message),
+    )
     response['id'] = run.message_id
     return {**response, **run.ids}
 
@@ -325,19 +353,37 @@ def _sse(data) -> str:
     return f'data: {json.dumps(data, ensure_ascii=False)}\n\n'
 
 
+class _SentText:
+    """How much of each reply field a stream has sent."""
+
+    def __init__(self):
+        self.sent = {'reasoning_content': '', 'content': ''}
+
+    def delta(self, fields: dict) -> dict:
+        """The new text of each field. Rewritten text (e.g. a reasoning tag closing) can't be taken back: it waits."""
+        delta = {}
+        for key, text in fields.items():
+            if len(text) > len(self.sent[key]) and text.startswith(self.sent[key]):
+                delta[key] = text[len(self.sent[key]) :]
+                self.sent[key] = text
+        return delta
+
+    def diverged(self, fields: dict) -> bool:
+        return any(not text.startswith(self.sent[key]) for key, text in fields.items())
+
+
 async def _stream(run: _Run, include_usage: bool):
     finished = False
     try:
         yield _sse(run.chunk({'role': 'assistant', 'content': ''}))
-        sent = ''
+        sent = _SentText()
         last_write = time.monotonic()
         while run.running():
             await run.wait(STREAM_POLL_INTERVAL)
-            text = await _get_live_text(run.request, run.chat_id, run.message_id)
-            # A rewritten reply (e.g. a reasoning tag closing) can't be taken back: wait for the final text.
-            if text and len(text) > len(sent) and text.startswith(sent):
-                yield _sse(run.chunk({'content': text[len(sent) :]}))
-                sent = text
+            output = await _get_live_output(run.request, run.chat_id, run.message_id)
+            delta = sent.delta(get_reply_fields(output)) if output else {}
+            if delta:
+                yield _sse(run.chunk(delta))
                 last_write = time.monotonic()
             elif time.monotonic() - last_write > STREAM_KEEPALIVE_INTERVAL:
                 yield ': keepalive\n\n'
@@ -348,11 +394,12 @@ async def _stream(run: _Run, include_usage: bool):
         if error:
             yield _sse({'error': {'message': error, 'type': 'chat_run_error'}, **run.ids})
         else:
-            text = get_reply_text(message)
-            if not text.startswith(sent):
+            fields = get_reply_fields(message.get('output'), message.get('content'))
+            if sent.diverged(fields):
                 log.warning('Streamed reply for message %s differs from the saved reply', run.message_id)
-            elif len(text) > len(sent):
-                yield _sse(run.chunk({'content': text[len(sent) :]}))
+            delta = sent.delta(fields)
+            if delta:
+                yield _sse(run.chunk(delta))
             yield _sse(run.chunk({}, 'stop'))
             usage = get_openai_usage(message)
             if include_usage and usage:
