@@ -71,7 +71,7 @@ Both routes are available: `/api/v1/run/chat/completions` and `/api/run/chat/com
    - **Knowledge:** the model's **Knowledge** is searched through the built-in tools, which this route enables.
    - **Checks:** access and permissions are still checked downstream.
 3. **Runs the turn as the UI does.** It goes through the same pipeline: native tool loop, built-in tools, filters, knowledge and MCP servers. The task gets a session of its own, so built-in tools are offered. A tool that needs the browser gets an immediate "disconnected" answer instead of waiting.
-4. **Waits for the turn to finish, then answers.** The reply is the text of the assistant's messages in the turn, without tool-call markup.
+4. **Waits for the turn to finish, then answers.** The reply is the text of the assistant's messages in the turn, without tool-call markup. The whole turn (reasoning, tool calls and their results) comes in an extra `output` field.
 
 ## Request
 
@@ -100,6 +100,12 @@ Not accepted: client-side tools. A request with `tools` or `tool_choice`, a `rol
   "model": "my-workspace-model",
   "choices": [{"index": 0, "message": {"role": "assistant", "content": "Order 4711 shipped on…", "reasoning_content": "Let me look the order up…"}, "finish_reason": "stop"}],
   "usage": {"prompt_tokens": 14868, "completion_tokens": 49, "total_tokens": 14917},
+  "output": [
+    {"type": "reasoning", "id": "…", "content": [{"type": "output_text", "text": "Let me look the order up…"}], "status": "completed"},
+    {"type": "function_call", "id": "call_1", "call_id": "call_1", "name": "get_order", "arguments": "{\"id\": 4711}", "status": "completed"},
+    {"type": "function_call_output", "id": "…", "call_id": "call_1", "output": [{"type": "input_text", "text": "{\"status\": \"shipped\"…}"}], "status": "completed"},
+    {"type": "message", "id": "…", "role": "assistant", "content": [{"type": "output_text", "text": "Order 4711 shipped on…"}], "status": "completed"}
+  ],
   "chat_id": "92b8…",
   "message_id": "0dd5…"
 }
@@ -108,11 +114,16 @@ Not accepted: client-side tools. A request with `tools` or `tool_choice`, a `rol
 - `content` is the text of the assistant's messages in the turn.
 - `reasoning_content` holds the model's reasoning across the turn, including the reasoning between tool calls. It is the field Open WebUI uses when it emits the OpenAI format, and the one DeepSeek, vLLM and llama.cpp use. It is left out when the model gave no reasoning.
 - `usage` adds up every model call of the turn, so tool rounds are included.
+- `output` is the whole turn, in order: reasoning, each tool call, its result, and the messages. The items use the [Responses API](https://platform.openai.com/docs/api-reference/responses/object) item format (`reasoning`, `function_call`, `function_call_output`, `message`), which is how Open WebUI saves a reply. A client can use it to show the steps or act on a tool's result.
+  - Chat Completions has no field for tool calls the server already ran: `message.tool_calls` asks the client to run them, so they are not put there.
+  - Images a tool returned are `input_image` parts whose `image_url` is an Open WebUI file URL (`/api/v1/files/{id}/content`), readable with the same credentials.
+  - Calls Open WebUI hides in the chat, and item types other than these four (such as the code interpreter's), are left out.
 - `chat_id` and `message_id` point at the saved chat and reply. Clients that don't know these fields ignore them.
 
 `stream: true` returns Server-Sent Events:
 
 - **Chunks:** `chat.completion.chunk` objects carry the text as it is generated, with the reasoning in `delta.reasoning_content` and the answer in `delta.content`. The live reply is read about every 200 ms.
+- **Tool calls:** each tool call and each result is sent once it is complete, as an `output_item` (the same item as in `output`) on a chunk with an empty `delta`. Chunks come in the order of the turn, so a client gets the reasoning, then the call, then its result, and so on. OpenAI clients ignore the field.
 - **Keep-alive:** a `: keepalive` comment is sent while tools run.
 - **End of stream:** a final chunk with `finish_reason: "stop"`, then a usage chunk if `stream_options.include_usage` is set, then `data: [DONE]`.
 

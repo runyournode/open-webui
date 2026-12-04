@@ -138,27 +138,46 @@ def get_reply_text(message: dict) -> str:
     )
 
 
+def _item_text(item: dict) -> str:
+    """A message's or reasoning item's text (a reasoning item without text gives its summary)."""
+    parts = item.get('content') or (item.get('summary') if item.get('type') == 'reasoning' else None) or []
+    if not isinstance(parts, list):
+        return ''
+    return ''.join(str(part['text']) for part in parts if isinstance(part, dict) and part.get('text') is not None)
+
+
 def get_reasoning_text(output: list | None) -> str:
-    """The model's reasoning across the turn, from the output's reasoning items (their text, else their summary)."""
-    texts = []
-    for item in output if isinstance(output, list) else []:
-        if not isinstance(item, dict) or item.get('type') != 'reasoning':
-            continue
-        parts = item.get('content') or item.get('summary') or []
-        if not isinstance(parts, list):
-            continue
-        text = ''.join(str(part['text']) for part in parts if isinstance(part, dict) and part.get('text') is not None)
-        if text.strip():
-            texts.append(text)
-    return '\n'.join(texts)
+    """The model's reasoning across the turn, from the output's reasoning items."""
+    texts = [
+        _item_text(item)
+        for item in (output if isinstance(output, list) else [])
+        if isinstance(item, dict) and item.get('type') == 'reasoning'
+    ]
+    return '\n'.join(text for text in texts if text.strip())
 
 
-def get_reply_fields(output: list | None, content=None) -> dict:
-    """The reply as the chat completion fields carrying it: reasoning_content, as Open WebUI emits it, and content."""
-    return {
-        'reasoning_content': get_reasoning_text(output),
-        'content': get_output_text(output) or (content if isinstance(content, str) else ''),
-    }
+# The Responses API fields kept for each item type; the rest is Open WebUI's display data.
+OUTPUT_ITEM_FIELDS = {
+    'reasoning': ('content', 'summary'),
+    'function_call': ('call_id', 'name', 'arguments'),
+    'function_call_output': ('call_id', 'output'),
+    'message': ('role', 'content'),
+}
+
+
+def get_output_items(output: list | None) -> list[dict]:
+    """The turn as Responses API items, in order: reasoning, tool calls, their results and messages.
+
+    Calls Open WebUI hides in the chat (and their results) are left out, as are other item types.
+    """
+    items = [item for item in output if isinstance(item, dict)] if isinstance(output, list) else []
+    hidden = {item.get('call_id') for item in items if item.get('type') == 'function_call' and item.get('hidden')}
+    return [
+        {key: item[key] for key in ('type', 'id', *fields, 'status') if item.get(key) is not None}
+        for item in items
+        if (fields := OUTPUT_ITEM_FIELDS.get(item.get('type'))) is not None
+        and (item.get('call_id') is None or item['call_id'] not in hidden)
+    ]
 
 
 def get_openai_usage(message: dict) -> dict | None:
@@ -329,6 +348,12 @@ class _Run:
         data['choices'][0]['finish_reason'] = finish_reason
         return {**data, **self.ids}
 
+    def event_chunk(self, event: dict) -> dict:
+        """A chunk for a text delta, or an empty delta carrying a tool call or result as output_item."""
+        if 'delta' in event:
+            return self.chunk(event['delta'])
+        return {**self.chunk({}), 'output_item': event['output_item']}
+
 
 async def _respond(run: _Run):
     try:
@@ -346,44 +371,91 @@ async def _respond(run: _Run):
         usage=get_openai_usage(message),
     )
     response['id'] = run.message_id
-    return {**response, **run.ids}
+    return {**response, 'output': get_output_items(message.get('output')), **run.ids}
 
 
 def _sse(data) -> str:
     return f'data: {json.dumps(data, ensure_ascii=False)}\n\n'
 
 
-class _SentText:
-    """How much of each reply field a stream has sent."""
+class _StreamedOutput:
+    """What a stream has sent of the turn's output. It goes through the items in order, so the events keep it."""
+
+    TEXT_FIELDS = {'reasoning': 'reasoning_content', 'message': 'content'}
 
     def __init__(self):
-        self.sent = {'reasoning_content': '', 'content': ''}
+        self.text = {}  # item id -> text sent
+        self.items = set()  # ids of the tool items sent
+        self.started = set()  # text fields with text sent
+        self.diverged = False
 
-    def delta(self, fields: dict) -> dict:
-        """The new text of each field. Rewritten text (e.g. a reasoning tag closing) can't be taken back: it waits."""
-        delta = {}
-        for key, text in fields.items():
-            if len(text) > len(self.sent[key]) and text.startswith(self.sent[key]):
-                delta[key] = text[len(self.sent[key]) :]
-                self.sent[key] = text
-        return delta
+    def events(self, output: list | None, final: bool = False) -> list[dict]:
+        """What is new, in order: {'delta': ...} for text, {'output_item': ...} for a tool call or result once complete.
 
-    def diverged(self, fields: dict) -> bool:
-        return any(not text.startswith(self.sent[key]) for key, text in fields.items())
+        A live item that isn't ready (a tool call without its result, text that was rewritten, e.g. by a reasoning
+        tag closing) holds back what follows it. Once the turn is over (final), rewritten text is skipped.
+        """
+        events = []
+        items = get_output_items(output)
+        has_output = {item.get('call_id') for item in items if item['type'] == 'function_call_output'}
+        for index, item in enumerate(items):
+            key = item.get('id') or str(index)
+            last = index == len(items) - 1
+            if item['type'] in self.TEXT_FIELDS:
+                field, text, sent = self.TEXT_FIELDS[item['type']], _item_text(item), self.text.get(key, '')
+                if not text.startswith(sent) or (not sent and not text.strip()):
+                    self.diverged = self.diverged or not text.startswith(sent)
+                    if last and not final:
+                        break
+                    continue
+                if len(text) > len(sent):
+                    new = text[len(sent) :]
+                    # Items are joined with a newline, as in the reply that isn't streamed.
+                    events.append({'delta': {field: f'\n{new}' if not sent and field in self.started else new}})
+                    self.text[key] = text
+                    self.started.add(field)
+            elif key not in self.items:
+                if not final and (
+                    (item['type'] == 'function_call' and item.get('call_id') not in has_output)
+                    or item.get('status') == 'in_progress'
+                ):
+                    break
+                events.append({'output_item': item})
+                self.items.add(key)
+        return _merge_deltas(events)
+
+    def final_events(self, message: dict) -> list[dict]:
+        """What is left to send of the saved reply."""
+        events = self.events(message.get('output'), final=True)
+        if 'content' not in self.started and isinstance(message.get('content'), str) and message['content']:
+            events.append({'delta': {'content': message['content']}})  # A reply saved without output items.
+        return events
+
+
+def _merge_deltas(events: list[dict]) -> list[dict]:
+    merged = []
+    for event in events:
+        if merged and 'delta' in event and 'delta' in merged[-1]:
+            delta = merged[-1]['delta']
+            for field, text in event['delta'].items():
+                delta[field] = delta.get(field, '') + text
+        else:
+            merged.append(event)
+    return merged
 
 
 async def _stream(run: _Run, include_usage: bool):
     finished = False
     try:
         yield _sse(run.chunk({'role': 'assistant', 'content': ''}))
-        sent = _SentText()
+        sent = _StreamedOutput()
         last_write = time.monotonic()
         while run.running():
             await run.wait(STREAM_POLL_INTERVAL)
-            output = await _get_live_output(run.request, run.chat_id, run.message_id)
-            delta = sent.delta(get_reply_fields(output)) if output else {}
-            if delta:
-                yield _sse(run.chunk(delta))
+            events = sent.events(await _get_live_output(run.request, run.chat_id, run.message_id))
+            for event in events:
+                yield _sse(run.event_chunk(event))
+            if events:
                 last_write = time.monotonic()
             elif time.monotonic() - last_write > STREAM_KEEPALIVE_INTERVAL:
                 yield ': keepalive\n\n'
@@ -394,12 +466,10 @@ async def _stream(run: _Run, include_usage: bool):
         if error:
             yield _sse({'error': {'message': error, 'type': 'chat_run_error'}, **run.ids})
         else:
-            fields = get_reply_fields(message.get('output'), message.get('content'))
-            if sent.diverged(fields):
+            for event in sent.final_events(message):
+                yield _sse(run.event_chunk(event))
+            if sent.diverged:
                 log.warning('Streamed reply for message %s differs from the saved reply', run.message_id)
-            delta = sent.delta(fields)
-            if delta:
-                yield _sse(run.chunk(delta))
             yield _sse(run.chunk({}, 'stop'))
             usage = get_openai_usage(message)
             if include_usage and usage:

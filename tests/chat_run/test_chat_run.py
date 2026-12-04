@@ -11,12 +11,12 @@ os.environ.setdefault('DATA_DIR', tempfile.mkdtemp(prefix='owui-chat-run-'))
 os.environ.setdefault('WEBUI_SECRET_KEY', 'test-only-secret')
 
 from open_webui.utils.chat_run import (  # noqa: E402
-    _SentText,
+    _StreamedOutput,
     apply_model_defaults,
     build_chat_messages,
     get_openai_usage,
+    get_output_items,
     get_reasoning_text,
-    get_reply_fields,
     get_reply_text,
 )
 
@@ -188,31 +188,68 @@ async def test_model_without_settings_adds_nothing():
 
 
 TOOL_TURN = [
-    {'type': 'reasoning', 'content': [{'type': 'output_text', 'text': 'Look it up.'}], 'summary': None},
-    {'type': 'function_call', 'name': 'lookup', 'arguments': '{}'},
-    {'type': 'function_call_output', 'output': [{'type': 'input_text', 'text': '42'}]},
-    {'type': 'reasoning', 'content': [], 'summary': [{'type': 'summary_text', 'text': 'It said 42.'}]},
-    {'type': 'reasoning', 'content': [{'type': 'output_text', 'text': '  '}]},
-    {'type': 'message', 'content': [{'type': 'output_text', 'text': 'It is 42.'}]},
+    {
+        'type': 'reasoning',
+        'id': 'r1',
+        'content': [{'type': 'output_text', 'text': 'Look it up.'}],
+        'summary': None,
+        'start_tag': '<think>',
+        'status': 'completed',
+    },
+    {'type': 'function_call', 'id': 'c1', 'call_id': 'c1', 'name': 'lookup', 'arguments': '{}', 'hidden': False},
+    {'type': 'function_call_output', 'id': 'o1', 'call_id': 'c1', 'output': [{'type': 'input_text', 'text': '42'}]},
+    {'type': 'function_call', 'id': 'c2', 'call_id': 'c2', 'name': 'dispatch', 'arguments': '{}', 'hidden': True},
+    {'type': 'function_call_output', 'id': 'o2', 'call_id': 'c2', 'output': []},
+    {'type': 'reasoning', 'id': 'r2', 'content': [], 'summary': [{'type': 'summary_text', 'text': 'It said 42.'}]},
+    {'type': 'reasoning', 'id': 'r3', 'content': [{'type': 'output_text', 'text': '  '}]},
+    {'type': 'open_webui:code_interpreter', 'id': 'x1'},
+    {'type': 'message', 'id': 'm1', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'It is 42.'}]},
 ]
 
 
 def test_reasoning_text_joins_each_reasoning_item():
     assert get_reasoning_text(TOOL_TURN) == 'Look it up.\nIt said 42.'
     assert get_reasoning_text(None) == ''
-    assert get_reply_fields(TOOL_TURN) == {'reasoning_content': 'Look it up.\nIt said 42.', 'content': 'It is 42.'}
-    assert get_reply_fields([], 'Saved text') == {'reasoning_content': '', 'content': 'Saved text'}
 
 
-def test_stream_sends_only_new_text_and_holds_back_rewrites():
-    sent = _SentText()
-    assert sent.delta({'reasoning_content': 'Look', 'content': ''}) == {'reasoning_content': 'Look'}
-    assert sent.delta({'reasoning_content': 'Look it up.', 'content': 'It'}) == {
-        'reasoning_content': ' it up.',
-        'content': 'It',
+def test_output_items_keep_the_chain_in_responses_format():
+    items = get_output_items(TOOL_TURN)
+    assert [item['id'] for item in items] == ['r1', 'c1', 'o1', 'r2', 'r3', 'm1']
+    assert items[0] == {
+        'type': 'reasoning',
+        'id': 'r1',
+        'content': [{'type': 'output_text', 'text': 'Look it up.'}],
+        'status': 'completed',
     }
-    assert sent.delta({'reasoning_content': 'Look it up.', 'content': 'It'}) == {}
-    # A rewritten field is not resent; the other still streams.
-    assert sent.delta({'reasoning_content': 'Rewritten', 'content': 'It is'}) == {'content': ' is'}
-    assert sent.diverged({'reasoning_content': 'Rewritten', 'content': 'It is'})
-    assert not sent.diverged({'reasoning_content': 'Look it up. More', 'content': 'It is 42.'})
+    assert items[1] == {'type': 'function_call', 'id': 'c1', 'call_id': 'c1', 'name': 'lookup', 'arguments': '{}'}
+
+
+def _texts(events):
+    return [event.get('delta') or event['output_item']['id'] for event in events]
+
+
+def test_stream_sends_the_chain_in_order():
+    sent = _StreamedOutput()
+    # The call waits for its result; the reasoning before it goes out.
+    assert _texts(sent.events(TOOL_TURN[:2])) == [{'reasoning_content': 'Look it up.'}]
+    assert _texts(sent.events(TOOL_TURN[:3])) == ['c1', 'o1']
+    assert _texts(sent.events(TOOL_TURN)) == [{'reasoning_content': '\nIt said 42.', 'content': 'It is 42.'}]
+    assert sent.events(TOOL_TURN) == []
+    assert not sent.diverged
+
+
+def test_stream_holds_back_rewritten_text_until_the_end():
+    sent = _StreamedOutput()
+    live = [{'type': 'message', 'id': 'm1', 'content': [{'type': 'output_text', 'text': '<think>x'}]}]
+    assert _texts(sent.events(live)) == [{'content': '<think>x'}]
+    saved = [
+        {'type': 'reasoning', 'id': 'r1', 'content': [{'type': 'output_text', 'text': 'x'}]},
+        {'type': 'message', 'id': 'm1', 'content': [{'type': 'output_text', 'text': 'Answer'}]},
+    ]
+    assert sent.events(saved) == [{'delta': {'reasoning_content': 'x'}}]
+    assert sent.final_events({'output': saved}) == []
+    assert sent.diverged
+
+
+def test_stream_sends_a_saved_reply_without_output_items():
+    assert _StreamedOutput().final_events({'content': 'Plain'}) == [{'delta': {'content': 'Plain'}}]
