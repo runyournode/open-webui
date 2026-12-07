@@ -361,7 +361,15 @@ class _ChatTarget:
         return self.chat_id is None or self.created_chat_id is not None
 
 
-async def _prepare_chat(request: Request, form_data: dict, user, model_id: str, retention: str, earlier_turns: list):
+async def _prepare_chat(
+    request: Request,
+    form_data: dict,
+    user,
+    model_id: str,
+    retention: str,
+    earlier_turns: list,
+    parent_message_id: str | None = None,
+):
     """The chat the turn runs in: a saved chat to continue, or a new one (in a folder if asked)."""
     chat_id = form_data.get('chat_id') or None
     if chat_id:
@@ -376,11 +384,22 @@ async def _prepare_chat(request: Request, form_data: dict, user, model_id: str, 
         ):
             raise HTTPException(status.HTTP_400_BAD_REQUEST, 'The chat is not in this folder.')
         messages_map = await Chats.get_messages_map_by_chat_id(chat_id) or {}
-        current_id = chat.current_message_id
-        parent_id = Chats._last_descendant_id(messages_map, current_id) if current_id in messages_map else None
+        if parent_message_id is not None:
+            # Answer after this message, as editing or regenerating in the UI starts a branch from it.
+            if (messages_map.get(parent_message_id) or {}).get('role') != 'assistant':
+                raise HTTPException(status.HTTP_404_NOT_FOUND, ERROR_MESSAGES.NOT_FOUND)
+            parent_id = parent_message_id
+        else:
+            current_id = chat.current_message_id
+            parent_id = Chats._last_descendant_id(messages_map, current_id) if current_id in messages_map else None
         # As in the UI, a finished reply can be followed up while its title, tags or follow-ups still generate.
         last = messages_map.get(parent_id) or {}
         replying = last.get('role') != 'assistant' or not last.get('done')
+        if parent_message_id is not None:
+            # A branch from an older message: any reply still being written in the chat counts.
+            replying = replying or any(
+                message.get('role') == 'assistant' and not message.get('done') for message in messages_map.values()
+            )
         if parent_id and replying and await has_active_runs(request.app.state.redis, chat_id):
             raise HTTPException(status.HTTP_409_CONFLICT, 'A reply is still running in this chat.')
         params = (chat.chat or {}).get('params') if isinstance(chat.chat, dict) else None
@@ -732,9 +751,13 @@ def _validate_request(form_data: dict) -> tuple[str, str]:
     return model_id, retention
 
 
-async def run_chat_completion(request: Request, form_data: dict, user):
-    """Run an OpenAI chat completion request as a saved chat turn, and answer once the turn is done."""
-    model_id, retention = _validate_request(form_data)
+async def start_run(
+    request: Request, form_data: dict, user, model_id: str, retention: str, parent_message_id: str | None = None
+) -> _Run:
+    """Start a request (Chat Completions fields, plus the Open WebUI ones) as a saved chat turn.
+
+    parent_message_id: with chat_id, the message to answer after (default: the newest of the branch shown).
+    """
     if not request.app.state.MODELS:
         await get_all_models(request, user=user)
     form_data = await apply_model_defaults(request, form_data, model_id)
@@ -742,7 +765,9 @@ async def run_chat_completion(request: Request, form_data: dict, user):
     system_messages, history = build_chat_messages(form_data.get('messages'), model_id, user)
     *earlier_turns, user_message = history
     async with _chat_lock(request, form_data.get('chat_id')):
-        target = await _prepare_chat(request, form_data, user, model_id, retention, earlier_turns)
+        target = await _prepare_chat(
+            request, form_data, user, model_id, retention, earlier_turns, parent_message_id=parent_message_id
+        )
         chat_id, created_chat_id, parent_id = target.chat_id, target.created_chat_id, target.parent_id
         form_data, system_messages = apply_chat_settings(form_data, system_messages, target.params, user)
 
@@ -786,7 +811,7 @@ async def run_chat_completion(request: Request, form_data: dict, user):
         await Chats.update_chat_title_by_id(result['chat_id'], str(form_data['chat_title']))
 
     run_ids = result.get('run_ids') or []
-    run = _Run(
+    return _Run(
         request=request,
         user=user,
         model_id=model_id,
@@ -796,6 +821,12 @@ async def run_chat_completion(request: Request, form_data: dict, user):
         run_id=run_ids[0] if run_ids else None,
         include_output=form_data.get('include_output') is True,
     )
+
+
+async def run_chat_completion(request: Request, form_data: dict, user):
+    """Run an OpenAI chat completion request as a saved chat turn, and answer once the turn is done."""
+    model_id, retention = _validate_request(form_data)
+    run = await start_run(request, form_data, user, model_id, retention)
     if form_data.get('stream') is not True:
         return await _respond(run)
     include_usage = bool((form_data.get('stream_options') or {}).get('include_usage'))
