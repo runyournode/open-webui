@@ -6,6 +6,7 @@ completion, streamed or not, once the turn is done.
 """
 
 import asyncio
+import contextlib
 import datetime as dt
 import hashlib
 import json
@@ -36,8 +37,8 @@ log = logging.getLogger(__name__)
 CHAT_RETENTION_MODES = ('keep', 'archive', 'delete')
 STREAM_POLL_INTERVAL = 0.2
 STREAM_KEEPALIVE_INTERVAL = 15
-FOLDER_LOCK_TIMEOUT = 10
-_folder_locks: dict[tuple, asyncio.Lock] = {}
+LOCK_TIMEOUT = 10
+_locks: dict[tuple, asyncio.Lock] = {}
 
 # Fields this route sets itself; a client value would change how the turn is saved or run.
 RESERVED_FIELDS = (
@@ -287,19 +288,25 @@ async def _create_folder(request: Request, user, name: str, parent_id: str | Non
     return folder
 
 
-def _folder_lock(request: Request, user, name: str, parent_id: str | None):
-    """Held while a folder_path segment is looked up and created, so concurrent runs naming the same new path
-    don't each create a copy of it. Shared across workers and replicas when Redis is set up."""
-    key = (user.id, parent_id, name.lower())
+def _lock(request: Request, *key):
+    """A lock shared across workers and replicas when Redis is set up, else within this process."""
     redis = getattr(request.app.state, 'redis', None)
     if redis:
         digest = hashlib.sha256('/'.join(str(part) for part in key).encode()).hexdigest()
-        return redis.lock(
-            f'{REDIS_KEY_PREFIX}:runs:folder_lock:{digest}',
-            timeout=FOLDER_LOCK_TIMEOUT,
-            blocking_timeout=FOLDER_LOCK_TIMEOUT,
-        )
-    return _folder_locks.setdefault(key, asyncio.Lock())
+        return redis.lock(f'{REDIS_KEY_PREFIX}:runs:lock:{digest}', timeout=LOCK_TIMEOUT, blocking_timeout=LOCK_TIMEOUT)
+    return _locks.setdefault(key, asyncio.Lock())
+
+
+def _folder_lock(request: Request, user, name: str, parent_id: str | None):
+    """Held while a folder_path segment is looked up and created, so concurrent runs naming the same new path
+    don't each create a copy of it."""
+    return _lock(request, 'folder', user.id, parent_id, name.lower())
+
+
+def _chat_lock(request: Request, chat_id: str | None):
+    """Held from the "is a reply still running?" check until the run is registered, so two requests continuing
+    the same chat at once can't both start a reply."""
+    return _lock(request, 'chat', chat_id) if chat_id else contextlib.nullcontext()
 
 
 async def _path_folder(request: Request, user, name: str, parent_id: str | None, missing: str | None):
@@ -734,44 +741,47 @@ async def run_chat_completion(request: Request, form_data: dict, user):
     form_data = await apply_memory_preference(form_data, user)
     system_messages, history = build_chat_messages(form_data.get('messages'), model_id, user)
     *earlier_turns, user_message = history
-    target = await _prepare_chat(request, form_data, user, model_id, retention, earlier_turns)
-    chat_id, created_chat_id, parent_id = target.chat_id, target.created_chat_id, target.parent_id
-    form_data, system_messages = apply_chat_settings(form_data, system_messages, target.params, user)
+    async with _chat_lock(request, form_data.get('chat_id')):
+        target = await _prepare_chat(request, form_data, user, model_id, retention, earlier_turns)
+        chat_id, created_chat_id, parent_id = target.chat_id, target.created_chat_id, target.parent_id
+        form_data, system_messages = apply_chat_settings(form_data, system_messages, target.params, user)
 
-    user_message['parentId'] = parent_id
-    user_message.pop('childrenIds', None)
-    files = [*(user_message.pop('files', None) or []), *(form_data.get('files') or [])]
-    if files:
-        user_message['files'] = files
+        user_message['parentId'] = parent_id
+        user_message.pop('childrenIds', None)
+        files = [*(user_message.pop('files', None) or []), *(form_data.get('files') or [])]
+        if files:
+            user_message['files'] = files
 
-    assistant_message_id = str(uuid4())
-    payload = {key: value for key, value in form_data.items() if key not in RESERVED_FIELDS}
-    payload.update(
-        {
-            'model': model_id,
-            'messages': [*system_messages, {'role': 'user', 'content': user_message['content']}],
-            # Streaming keeps the live reply readable while the turn runs.
-            'stream': True,
-            'id': assistant_message_id,
-            'parent_id': parent_id,
-            'user_message': user_message,
-            # No browser is behind this session: client-side calls fail at once instead of waiting.
-            'session_id': f'api:{uuid4().hex}',
-            'folder_id': target.folder_id,
-            'variables': prompt_variables(request, user, form_data.get('variables')),
-            'background_tasks': background_tasks(form_data, user, target.new, retention),
-            **({'chat_id': chat_id} if chat_id else {}),
-        }
-    )
+        assistant_message_id = str(uuid4())
+        payload = {key: value for key, value in form_data.items() if key not in RESERVED_FIELDS}
+        payload.update(
+            {
+                'model': model_id,
+                'messages': [*system_messages, {'role': 'user', 'content': user_message['content']}],
+                # Streaming keeps the live reply readable while the turn runs.
+                'stream': True,
+                'id': assistant_message_id,
+                'parent_id': parent_id,
+                'user_message': user_message,
+                # No browser is behind this session: client-side calls fail at once instead of waiting.
+                'session_id': f'api:{uuid4().hex}',
+                'folder_id': target.folder_id,
+                'variables': prompt_variables(request, user, form_data.get('variables')),
+                'background_tasks': background_tasks(form_data, user, target.new, retention),
+                **({'chat_id': chat_id} if chat_id else {}),
+            }
+        )
 
-    try:
-        result = await request.app.state.CHAT_COMPLETION_HANDLER(request, payload, user)
-    except Exception:
-        if created_chat_id and retention == 'delete':
-            await apply_chat_retention(request, created_chat_id, retention, user)
-        raise
+        try:
+            result = await request.app.state.CHAT_COMPLETION_HANDLER(request, payload, user)
+        except Exception:
+            if created_chat_id and retention == 'delete':
+                await apply_chat_retention(request, created_chat_id, retention, user)
+            raise
     if not isinstance(result, dict) or not result.get('chat_id'):
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, 'The chat run did not start.')
+    if result.get('queued'):
+        raise HTTPException(status.HTTP_409_CONFLICT, 'A reply is still running in this chat: the message was queued.')
     if form_data.get('chat_title') and not created_chat_id:
         await Chats.update_chat_title_by_id(result['chat_id'], str(form_data['chat_title']))
 

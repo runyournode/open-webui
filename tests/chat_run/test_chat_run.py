@@ -12,6 +12,7 @@ os.environ.setdefault('DATA_DIR', tempfile.mkdtemp(prefix='owui-chat-run-'))
 os.environ.setdefault('WEBUI_SECRET_KEY', 'test-only-secret')
 
 from open_webui.utils.chat_run import (  # noqa: E402
+    _chat_lock,
     _folder_lock,
     _folder_path_names,
     _StreamedOutput,
@@ -389,7 +390,24 @@ def test_folder_lock_is_shared_through_redis_when_set_up():
             return name, kwargs
 
     name, kwargs = _folder_lock(request(Redis()), User(), 'Evals', None)
-    assert name.startswith('open-webui:runs:folder_lock:')
+    assert name.startswith('open-webui:runs:lock:')
     assert name == _folder_lock(request(Redis()), User(), 'EVALS', None)[0]
     assert name != _folder_lock(request(Redis()), User(), 'Evals', 'p')[0]
     assert kwargs['timeout'] and kwargs['blocking_timeout']
+
+
+def test_chat_lock_is_per_chat_and_shared_through_redis():
+    def request(redis):
+        return SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(redis=redis)))
+
+    assert _chat_lock(request(None), 'c1') is _chat_lock(request(None), 'c1')
+    assert _chat_lock(request(None), 'c1') is not _chat_lock(request(None), 'c2')
+    # A new chat has nothing to race on.
+    assert _chat_lock(request(None), None) is not _chat_lock(request(None), None)
+
+    class Redis:
+        def lock(self, name, **kwargs):
+            return name
+
+    assert _chat_lock(request(Redis()), 'c1') == _chat_lock(request(Redis()), 'c1')
+    assert _chat_lock(request(Redis()), 'c1') != _folder_lock(request(Redis()), User(), 'c1', None)
